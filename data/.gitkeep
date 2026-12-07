@@ -1,0 +1,2 @@
+# 此目录用于 Docker Compose 持久化 SQLite 数据库（挂载到容器 /data）。
+# 数据库文件 board_depth.db 首次启动时自动创建，不入库。

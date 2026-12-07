@@ -1,0 +1,16 @@
+services:
+  board-depth-web:
+    build: .
+    image: board-depth-web:latest
+    container_name: board-depth-web
+    ports:
+      # 主机 8000（演示入口）与 5000 均映射到容器内 Flask/gunicorn 端口
+      - "8000:5000"
+      - "5000:5000"
+    environment:
+      DB_PATH: /data/board_depth.db
+      TZ: Asia/Shanghai
+    volumes:
+      # SQLite 数据库文件持久化到宿主机 ./data
+      - ./data:/data
+    restart: unless-stopped

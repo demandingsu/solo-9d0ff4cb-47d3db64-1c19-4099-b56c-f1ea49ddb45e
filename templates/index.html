@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>展板双面挂条 · 限深工作台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">限深</div>
+      <div>
+        <h1>展板双面挂条 · 钻孔限深工作台</h1>
+        <p class="subtitle">宽 / 高 / 厚与孔心均按毫米录入；沿竖边翻面后两面孔心均以「所见左上角」为原点</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="healthBadge" class="badge badge-muted">服务检测中…</span>
+      <button type="button" id="btnDemo" class="btn btn-accent">⚡ 一键生成演示展板</button>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ===================== 左：录入 ===================== -->
+  <section class="col col-input">
+    <form id="boardForm" class="card" novalidate>
+      <div class="card-head">
+        <h2>① 录入展板与孔位</h2>
+        <button type="button" id="btnFillDemo" class="btn btn-ghost btn-sm">填入示例数据</button>
+      </div>
+
+      <fieldset class="block">
+        <legend>展板参数（mm）</legend>
+        <div class="grid-4">
+          <label class="field">
+            <span>展板名称</span>
+            <input id="fName" type="text" value="未命名展板" maxlength="60" placeholder="例如：门厅主展板">
+          </label>
+          <label class="field">
+            <span>宽 W（左右）</span>
+            <input id="fWidth" type="number" min="1" step="1" value="1200" required>
+          </label>
+          <label class="field">
+            <span>高 H（上下）</span>
+            <input id="fHeight" type="number" min="1" step="1" value="800" required>
+          </label>
+          <label class="field">
+            <span>厚 T（板厚）</span>
+            <input id="fThickness" type="number" min="0.1" step="0.5" value="28" required>
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset class="block">
+        <legend>挂条与固定孔 <span class="hint">每根挂条在同一面有 2 个孔，最多 16 根</span></legend>
+        <div id="stripEditor" class="strip-editor"></div>
+        <div class="editor-actions">
+          <button type="button" id="btnAddStrip" class="btn btn-outline">＋ 添加挂条</button>
+          <span id="stripCount" class="count-pill">0 / 16</span>
+        </div>
+      </fieldset>
+
+      <div id="formErrors" class="alert alert-error" hidden></div>
+
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary btn-lg">保存并生成限深方案</button>
+        <button type="button" id="btnResetForm" class="btn btn-ghost">清空表单</button>
+      </div>
+
+      <details class="rules">
+        <summary>计算规则说明（点击展开）</summary>
+        <ul>
+          <li>孔心坐标从<b>该面所见左上角</b>量起；背面沿竖边翻面，投影到正面基准时 x 取 <code>W − x背</code>，y 不变。</li>
+          <li>同面孔口圆盘必须完整在板内，且任意两孔不得重叠（含不同挂条之间）。</li>
+          <li>每根挂条给出 <b>搭配 A 稳妥限深</b> 与 <b>搭配 B 加深固定</b> 两组孔深。</li>
+          <li>正反孔口投影相叠处余厚 = <code>T − d正 − d背</code>；其余孔下余厚 = <code>T − d</code>。</li>
+          <li>系统枚举每根挂条的两种选组（最多 2¹⁶），选择<b>全局最薄处余厚最大且严格为正</b>的一组；并列时总钻深更小者优先。</li>
+          <li>回填实钻深度后记录只能加深；重排各孔限深不得浅于实测；实测一更新即停用旧方案表，排不出时给出提示且实测照存。</li>
+        </ul>
+      </details>
+    </form>
+
+    <div class="card">
+      <div class="card-head"><h2>已保存的展板（SQLite）</h2>
+        <button type="button" id="btnRefreshBoards" class="btn btn-ghost btn-sm">刷新</button>
+      </div>
+      <div id="boardList" class="board-list"><p class="muted">加载中…</p></div>
+    </div>
+  </section>
+
+  <!-- ===================== 右：方案工作台 ===================== -->
+  <section class="col col-work">
+    <div id="emptyState" class="card empty-state">
+      <div class="empty-icon">📐</div>
+      <h2>从左侧录入板尺寸与孔位</h2>
+      <p>点击「保存并生成限深方案」，或直接点右上角「一键生成演示展板」查看完整流程：双搭配 → 全局选优 → 余厚明细 → 实测回填 → 旧表停用与重排。</p>
+    </div>
+
+    <div id="workspace" hidden>
+      <div class="card ws-head-card">
+        <div class="ws-head">
+          <div>
+            <h2 id="wsTitle">展板</h2>
+            <p id="wsMeta" class="muted"></p>
+          </div>
+          <div class="ws-actions">
+            <button type="button" id="btnRegen" class="btn btn-outline">↻ 重新排方案</button>
+            <button type="button" id="btnDeleteBoard" class="btn btn-danger-ghost">删除展板</button>
+          </div>
+        </div>
+        <div id="planAlert" class="alert" hidden></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>孔位投影图</h2>
+          <span class="hint">蓝实线＝正面孔；橙虚线＝背面孔（已水平镜像到正面基准）；红点连线＝正反投影重叠</span>
+        </div>
+        <div id="diagram" class="diagram-wrap"></div>
+        <div class="legend">
+          <span><i class="dot dot-front"></i>正面孔口</span>
+          <span><i class="dot dot-back"></i>背面孔口（镜像投影）</span>
+          <span><i class="dot dot-overlap"></i>投影重叠对</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>② 最优选组与各孔限深</h2>
+          <span id="optimizeMeta" class="hint"></span>
+        </div>
+        <div id="planSummary" class="plan-summary"></div>
+        <div id="stripChoices" class="strip-choices"></div>
+        <div class="table-wrap">
+          <table class="depth-table">
+            <thead>
+              <tr>
+                <th>挂条 / 面</th><th>孔</th><th>孔心 X,Y (mm)</th><th>孔径</th>
+                <th>搭配 A 限深</th><th>搭配 B 限深</th><th>采用限深</th>
+                <th>实钻深度 (mm)</th><th></th>
+              </tr>
+            </thead>
+            <tbody id="holeTableBody"></tbody>
+          </table>
+        </div>
+        <p class="hint" id="previewHint"></p>
+        <div class="form-actions">
+          <button type="button" id="btnRestoreBest" class="btn btn-primary">恢复系统最优选组</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>③ 最薄处与余厚明细</h2><span class="hint">按余厚从小到大排列</span></div>
+        <div id="criticalList" class="critical-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>④ 方案版本与旧表停用记录</h2></div>
+        <div id="planHistory" class="plan-history"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>实测回填流水</h2></div>
+        <div id="auditList" class="audit-list"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 旧方案表查看弹窗 -->
+<div id="planModal" class="modal-mask" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="modalTitle">方案版本</h3>
+      <button type="button" id="btnCloseModal" class="btn btn-ghost btn-sm">关闭</button>
+    </div>
+    <div id="modalBody" class="modal-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<footer class="footer">
+  <span>Flask + SQLite · Docker Compose 演示 · 所有计算在服务端完成，刷新/重启后数据保留</span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
