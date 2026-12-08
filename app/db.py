@@ -397,6 +397,20 @@ def get_plan(conn: sqlite3.Connection, plan_id: int) -> dict[str, Any] | None:
     return parse_plan(row)
 
 
+def record_plan_rule_violations(conn: sqlite3.Connection, plan_id: int,
+                                violations: list[str]) -> None:
+    """把旧表违规明细写入该方案快照的 meta，便于反复打开时仍能看到原因。"""
+    row = conn.execute("SELECT meta_json FROM plan WHERE id = ?", (plan_id,)).fetchone()
+    if row is None:
+        return
+    meta = _parse_json(row["meta_json"], {})
+    meta["rule_violations"] = [str(v) for v in violations]
+    meta["rule_check"] = "violation"
+    conn.execute("UPDATE plan SET meta_json = ? WHERE id = ?",
+                 (json.dumps(meta, ensure_ascii=False), plan_id))
+    conn.commit()
+
+
 def insert_plan(conn: sqlite3.Connection, board_id: int, result: dict[str, Any],
                 source: str) -> dict[str, Any]:
     row = conn.execute(
@@ -421,6 +435,8 @@ def insert_plan(conn: sqlite3.Connection, board_id: int, result: dict[str, Any],
             json.dumps(result.get("diagnostics", []), ensure_ascii=False),
             json.dumps({
                 "total_assignments": result.get("total_assignments"),
+                "unavailable_b_strips": result.get("unavailable_b_strips", []),
+                "rule_version": engine.PLAN_RULE_VERSION,
             }, ensure_ascii=False),
             report.get("min_residual_mm") if report else None,
         ),

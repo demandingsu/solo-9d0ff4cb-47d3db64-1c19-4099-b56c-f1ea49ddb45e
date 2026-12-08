@@ -210,6 +210,10 @@ input.invalid { border-color: var(--danger); background: var(--danger-bg); }
 .choice-opt .co-tag { font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; }
 .co-tag.best { background: #dbeafe; color: #1e40af; }
 .co-tag.preview { background: #fef3c7; color: #92400e; }
+.co-tag.blocked { background: #fee2e2; color: #991b1b; }
+.choice-opt.unavailable { background: #f8fafc; border-style: dashed; cursor: not-allowed; color: var(--muted); }
+.choice-opt.unavailable:hover { border-color: var(--line); }
+.choice-opt .co-blocked { display: block; font-size: 11.5px; color: var(--danger); margin-top: 2px; }
 
 /* ---------------- table ---------------- */
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }

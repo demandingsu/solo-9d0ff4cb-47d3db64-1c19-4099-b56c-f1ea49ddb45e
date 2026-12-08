@@ -28,6 +28,7 @@ MIN_ENGAGE_MM = 10.0            # 固定孔最小有效钻入深度下限
 ENGAGE_FACTOR = 1.5             # 标准钻入深度 ≈ 1.5 × 孔径
 DEEP_EXTRA_MM = 6.0             # 加深搭配相对标准搭配的增量
 MIN_WEB_MM = 1.0                # 加深档自身孔底至少保留的余厚
+PLAN_RULE_VERSION = "step-0.5-b-compliant-v2"  # 当前排表规则版本（写入方案快照）
 
 FACE_CN = {"front": "正面", "back": "背面"}
 FACE_CODE = {"front": "F", "back": "B"}
@@ -44,11 +45,24 @@ class ValidationError(ValueError):
 # ---------------------------------------------------------------------------
 # 基础工具
 # ---------------------------------------------------------------------------
-def round_half_up(value: float, step: float = ROUND_STEP) -> float:
-    """按 step 向上取到最近刻度（0.5 mm），避免银行家舍入。"""
+def ceil_to_step(value: float, step: float = ROUND_STEP) -> float:
+    """向上取到最近的 step 刻度（0.5 mm）。
+
+    与四舍五入不同，12.1 mm 必须取 12.5 mm，绝不能回落到 12.0 mm 而浅于
+    实测 / 工艺下限；值本身恰在刻度上时保持不变。用 ``round(..., 9)``
+    吸收二进制浮点误差后再取整。
+    """
     if value is None or (isinstance(value, float) and math.isnan(value)):
         return 0.0
-    n = math.floor(float(value) / step + 0.5)
+    n = math.ceil(round(float(value) / step, 9))
+    return round(n * step, 6)
+
+
+def floor_to_step(value: float, step: float = ROUND_STEP) -> float:
+    """向下取到最近的 step 刻度（0.5 mm）；用于 B 档最深合规刻度。"""
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return 0.0
+    n = math.floor(round(float(value) / step, 9))
     return round(n * step, 6)
 
 
@@ -284,17 +298,23 @@ def find_overlaps(holes: list[dict[str, Any]], width: float) -> list[dict[str, A
 # 两种钻深搭配的生成
 # ---------------------------------------------------------------------------
 def required_depth(diameter_mm: float) -> float:
-    """工艺上建议的最小钻入深度（0.5 mm 刻度向上取整）。"""
-    return round_half_up(max(MIN_ENGAGE_MM, ENGAGE_FACTOR * float(diameter_mm)))
+    """工艺上建议的最小钻入深度（最大刻度向上取整到 0.5 mm）。"""
+    return ceil_to_step(max(MIN_ENGAGE_MM, ENGAGE_FACTOR * float(diameter_mm)))
 
 
 def build_combos(board: dict[str, Any]) -> list[dict[str, Any]]:
-    """为每根挂条生成恰好两种可用的钻深搭配。
+    """为每根挂条生成 A / B 两种钻深搭配（按 0.5 mm 刻度）。
 
-    搭配 A「稳妥限深」：两孔取标准限深（满足最小钻入；若已回填实测，则
-    不浅于实测）——余厚最大化的基础档。
-    搭配 B「加深固定」：两孔在标准限深上增加 ``DEEP_EXTRA_MM``，并受
-    板厚留底 ``MIN_WEB_MM`` 约束——固定更强的备选档。
+    * 下界 ``floor = max(工艺下限, 实测深度)``：重排各孔限深不得浅于下界。
+    * 搭配 A「稳妥限深」：取**达到下界的最浅 0.5 mm 刻度**
+      ``ceil_to_step(floor)``。如实测 12.1 mm，A 取 12.5 mm，绝不回落
+      到 12.0 mm。
+    * 搭配 B「加深固定」：取**合规的最深 0.5 mm 刻度**，须同时满足
+      ① 达到同一下界；② 不超过原加深目标 ``floor + 6 mm``；
+      ③ 每孔孔底至少留 ``1 mm`` 板厚（深度 ≤ T − 1）。
+      即 ``floor_to_step(min(floor + 6, T − 1))``，且不浅于 A。
+    * 每根挂条任一孔不存在合规 B 刻度时，整根挂条的 B 搭配标记为
+      ``available = False``（选优、手动预览都不得使用）；A 仍按规则评估。
 
     注意：这里只生成候选；整板是否为正余厚、选哪一组，由
     :func:`select_best` 在全局枚举中决定。
@@ -303,22 +323,44 @@ def build_combos(board: dict[str, Any]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for si, strip in enumerate(board.get("strips", [])):
         s_label = strip_label(strip, si)
+        face = strip.get("face")
         hole_infos: list[dict[str, Any]] = []
         std_depths: dict[str, float] = {}
         deep_depths: dict[str, float] = {}
+        deep_failures: list[str] = []
         for hi, h in enumerate(strip.get("holes", [])):
             hv_key = hole_key(h) if h.get("id") is not None or h.get("key") else f"s{si}-h{hi}"
             dia = float(h["diameter_mm"])
             req = required_depth(dia)
             actual = h.get("actual_depth_mm")
             actual_num = float(actual) if actual is not None else None
-            # 重排不得选比实测更浅的深度：实测是硬下界
+            # 工艺下限与实测深度的较深者是不可突破的下界
             floor_val = req if actual_num is None else max(req, actual_num)
-            std = round_half_up(floor_val)
-            deep_raw = min(thickness - MIN_WEB_MM, floor_val + DEEP_EXTRA_MM)
-            deep = round_half_up(max(deep_raw, std))
+
+            # A：达到下界的最浅刻度（向上取整）
+            std = ceil_to_step(floor_val)
+
+            # B：合规的最深刻度（向下取整）
+            target = round(floor_val + DEEP_EXTRA_MM, 9)   # 原加深目标
+            max_by_web = round(thickness - MIN_WEB_MM, 9)  # 留 1 mm 板厚
+            deep = floor_to_step(min(target, max_by_web))
+            deep_ok = deep >= std - 1e-9 and deep > 0
+            if deep_ok:
+                deep_depths[hv_key] = deep
+            else:
+                hole_cn = f"孔{hi + 1}"
+                if max_by_web + 1e-9 < floor_val:
+                    reason = (
+                        f"{hole_cn}：板厚 {thickness:g} mm 留 {MIN_WEB_MM:g} mm 后最深 "
+                        f"{max_by_web:g} mm，达不到下限 {floor_val:g} mm"
+                    )
+                else:
+                    reason = (
+                        f"{hole_cn}：合规最深刻度 {deep:g} mm 达不到下限 {floor_val:g} mm"
+                        f"（A 需 {std:g} mm）"
+                    )
+                deep_failures.append(reason)
             std_depths[hv_key] = std
-            deep_depths[hv_key] = deep
             hole_infos.append({
                 "key": hv_key,
                 "hole_id": h.get("id"),
@@ -328,15 +370,26 @@ def build_combos(board: dict[str, Any]) -> list[dict[str, Any]]:
                 "diameter_mm": dia,
                 "actual_depth_mm": actual_num,
                 "required_depth_mm": req,
+                "depth_floor_mm": round(floor_val, 3),
                 "std_depth_mm": std,
-                "deep_depth_mm": deep,
+                "deep_target_mm": round(target, 3),
+                "deep_depth_mm": deep if deep_ok else None,
+                "deep_available": deep_ok,
             })
+
+        b_available = not deep_failures
+        b_reason = ""
+        if not b_available:
+            b_reason = (
+                f"{s_label} 的搭配 B 不可用：" + "；".join(deep_failures) +
+                f"。需达到下界且每孔至少留 {MIN_WEB_MM:g} mm 板厚。"
+            )
 
         result.append({
             "strip_id": strip.get("id"),
             "strip_seq": strip.get("seq", si + 1),
             "label": s_label,
-            "face": strip.get("face"),
+            "face": face,
             "holes": hole_infos,
             "combos": [
                 {
@@ -344,21 +397,168 @@ def build_combos(board: dict[str, Any]) -> list[dict[str, Any]]:
                     "code": "A",
                     "name": "搭配 A · 稳妥限深",
                     "strategy": "conservative",
-                    "summary": "两孔按标准限深钻孔，满足固定所需最小钻入，余厚最大",
+                    "available": True,
+                    "summary": "两孔取达到工艺下限与实测深度的最浅 0.5 mm 刻度，余厚最大",
                     "depths": std_depths,
+                    "unavailable_reason": "",
                 },
                 {
                     "index": 1,
                     "code": "B",
                     "name": "搭配 B · 加深固定",
                     "strategy": "deep",
-                    "summary": f"两孔在标准限深上各加深 {DEEP_EXTRA_MM:g} mm，"
-                               f"且孔底至少留 {MIN_WEB_MM:g} mm",
+                    "available": b_available,
+                    "summary": (
+                        f"两孔取合规的最深 0.5 mm 刻度：达到同一下限、"
+                        f"不超过原加深目标（+{DEEP_EXTRA_MM:g} mm）、"
+                        f"每孔至少留 {MIN_WEB_MM:g} mm 板厚"
+                    ),
                     "depths": deep_depths,
+                    "unavailable_reason": b_reason,
                 },
             ],
         })
     return result
+
+
+def unavailable_b_strips(combos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """返回 B 搭配不可用的挂条摘要（label / 原因），供接口与页面提示。"""
+    out: list[dict[str, Any]] = []
+    for sc in combos:
+        b = next((c for c in sc.get("combos", []) if c.get("index") == 1), None)
+        if b is not None and not b.get("available", True):
+            out.append({
+                "strip_id": sc.get("strip_id"),
+                "label": sc.get("label", ""),
+                "reason": b.get("unavailable_reason", ""),
+            })
+    return out
+
+
+def combo_available(sc: dict[str, Any], idx: int) -> bool:
+    """挂条 ``sc`` 的第 ``idx`` 种搭配是否可用（旧快照缺字段时按可用）。"""
+    for c in sc.get("combos", []):
+        if int(c.get("index", -1)) == int(idx):
+            return bool(c.get("available", True))
+    return False
+
+
+def hole_cn_from_info(info: dict[str, Any]) -> str:
+    return f"孔{info.get('seq', '?')}"
+
+
+def describe_combo_rule(idx: int) -> str:
+    """返回某搭配（0=A / 1=B）的现行排表规则摘要，供旧表复核提示。"""
+    if idx == 0:
+        return ("A 档须取达到工艺下限与实测深度的最浅 0.5 mm 刻度，"
+                "不得浅于下界")
+    return (f"B 档须为合规的最深 0.5 mm 刻度：达到同一下限、不超过原加深目标"
+            f"（下限 +{DEEP_EXTRA_MM:g} mm）、每孔至少留 {MIN_WEB_MM:g} mm 板厚；"
+            f"任一项不满足则整组 B 不可用")
+
+
+def check_plan_compliance(board: dict[str, Any],
+                          plan: dict[str, Any] | None) -> dict[str, Any]:
+    """按现行 0.5 mm 刻度与 B 档规则复核一张已落库的方案表。
+
+    用于打开旧板时识别「旧规则生成的违规档位」：A 必须是达到下界的最浅
+    刻度；B 必须可用时才存在，且取合规最深刻度（达到下界、不超过原加深
+    目标、每孔至少留 1 mm 板厚）。
+
+    返回 ``{checked, compliant, needs_replan, violations}``；历史快照缺少
+    新字段不作为违规，一切以当前孔位 / 实测数据重新推算的刻度为准。
+    """
+    if not plan:
+        return {"checked": False, "compliant": True, "needs_replan": False,
+                "violations": [], "rules": [describe_combo_rule(0), describe_combo_rule(1)]}
+
+    fresh = build_combos(board)
+    saved = plan.get("combos") or []
+    saved_by_id = {str(sc.get("strip_id")): sc for sc in saved}
+    choice = {str(k): int(v) for k, v in (plan.get("choice") or {}).items()}
+    thickness = float(board["thickness_mm"])
+    violations: list[str] = []
+
+    for sc in fresh:
+        label = sc.get("label", "")
+        sid = str(sc.get("strip_id"))
+        saved_sc = saved_by_id.get(sid)
+        if saved_sc is None:
+            violations.append(f"{label}：旧表缺少该挂条的深度档位")
+            continue
+        saved_combos = {int(c.get("index", -1)): c for c in saved_sc.get("combos", [])}
+        b_available = combo_available(sc, 1)
+
+        for info in sc["holes"]:
+            key = info["key"]
+            floor = info["depth_floor_mm"]
+            want_a = info["std_depth_mm"]
+            want_b = info["deep_depth_mm"]
+
+            saved_a = (saved_combos.get(0, {}).get("depths") or {}).get(key)
+            if saved_a is None:
+                violations.append(f"{label} {hole_cn_from_info(info)}：旧表缺少 A 档深度")
+            else:
+                saved_a = float(saved_a)
+                if saved_a + EPS < floor:
+                    violations.append(
+                        f"{label} {hole_cn_from_info(info)}：A 档 {saved_a:g} mm 浅于下界 "
+                        f"{floor:g} mm（需 ≥ 下界）"
+                    )
+                elif abs(saved_a - want_a) > EPS:
+                    violations.append(
+                        f"{label} {hole_cn_from_info(info)}：A 档 {saved_a:g} mm 不是达到下界的"
+                        f"最浅 0.5 mm 刻度（应为 {want_a:g} mm）"
+                    )
+
+            saved_b = (saved_combos.get(1, {}).get("depths") or {}).get(key)
+            if not b_available:
+                if saved_b is not None:
+                    violations.append(
+                        f"{label} {hole_cn_from_info(info)}：B 档无合规刻度（须达到下界、"
+                        f"不超过原加深目标、留足板厚），旧表仍列出 {float(saved_b):g} mm"
+                    )
+                if choice.get(sid) == 1:
+                    violations.append(f"{label}：B 档不可用，旧表仍选用 B 档")
+                continue
+            if saved_b is None:
+                violations.append(f"{label} {hole_cn_from_info(info)}：旧表缺少 B 档深度")
+                continue
+            saved_b = float(saved_b)
+            target = info["deep_target_mm"]
+            web = thickness - MIN_WEB_MM
+            if saved_b + EPS < floor:
+                violations.append(
+                    f"{label} {hole_cn_from_info(info)}：B 档 {saved_b:g} mm 未达到下限 "
+                    f"{floor:g} mm"
+                )
+            elif saved_b > target + EPS:
+                violations.append(
+                    f"{label} {hole_cn_from_info(info)}：B 档 {saved_b:g} mm 超过原加深目标 "
+                    f"{target:g} mm"
+                )
+            elif saved_b > web + EPS:
+                violations.append(
+                    f"{label} {hole_cn_from_info(info)}：B 档 {saved_b:g} mm 使孔底剩余板厚"
+                    f"不足 {MIN_WEB_MM:g} mm（须 ≤ {web:g} mm）"
+                )
+            elif abs(saved_b - want_b) > EPS:
+                violations.append(
+                    f"{label} {hole_cn_from_info(info)}：B 档 {saved_b:g} mm 不是合规最深 "
+                    f"0.5 mm 刻度（应为 {want_b:g} mm）"
+                )
+
+    return {
+        "checked": True,
+        "compliant": not violations,
+        "needs_replan": bool(violations),
+        "violations": violations,
+        "rules": [describe_combo_rule(0), describe_combo_rule(1)],
+    }
+
+
+def hole_cn_from_info(info: dict[str, Any]) -> str:
+    return f"孔{info.get('seq', '?')}"
 
 
 # ---------------------------------------------------------------------------
@@ -377,13 +577,19 @@ def evaluate_selection(board: dict[str, Any],
     holes = flatten_holes(board)
     hole_by_key = {hv["key"]: hv for hv in holes}
 
-    # 汇总本次选组下每个孔的限深
+    # 汇总本次选组下每个孔的限深；B 不可用的挂条不得被选中
     depths: dict[str, float] = {}
     chosen_meta: list[dict[str, Any]] = []
+    invalid_choices: list[str] = []
     for sc in combos:
         sid = sc["strip_id"]
         idx = int(choice.get(str(sid), choice.get(sid, 0)))
         idx = max(0, min(1, idx))
+        if not combo_available(sc, idx):
+            invalid_choices.append(
+                f"{sc.get('label', sid)} 的搭配 {'AB'[idx]} 不可用"
+            )
+            idx = 0  # 仅为生成可读报告，回落到 A；整份报告仍判不可行
         combo = sc["combos"][idx]
         for k, d in combo["depths"].items():
             depths[k] = float(d)
@@ -452,6 +658,9 @@ def evaluate_selection(board: dict[str, Any],
     # 深度本身必须为正
     if any(d <= 0 for d in depths.values()):
         feasible = False
+    # 选用了不可用的搭配（B 无合规刻度）同样判为不可行
+    if invalid_choices:
+        feasible = False
 
     points_sorted = sorted(points, key=lambda p: p["residual_raw_mm"])
     total_depth = sum(depths.values())
@@ -468,6 +677,7 @@ def evaluate_selection(board: dict[str, Any],
         "points": points_sorted,
         "depths": {k: round(v, 3) for k, v in depths.items()},
         "chosen": chosen_meta,
+        "invalid_choices": invalid_choices,
         "overlap_count": len(overlaps),
         "total_depth_mm": round(total_depth, 3),
     }
@@ -551,6 +761,8 @@ def plan_board(board: dict[str, Any]) -> dict[str, Any]:
         raise ValidationError(errors)
     combos = build_combos(board)
     selection = select_best(board, combos)
+    b_blocked = unavailable_b_strips(combos)
+    b_notes = [s["reason"] for s in b_blocked]
     if selection["feasible"]:
         rep = selection["best_report"]
         thinnest = "；".join(
@@ -561,6 +773,8 @@ def plan_board(board: dict[str, Any]) -> dict[str, Any]:
             f"枚举 {selection['total_assignments']} 种选组后，最优方案最薄处余厚 "
             f"{rep['min_residual_mm']:g} mm（>0）。最薄处：{thinnest}。"
         )
+        if b_notes:
+            message += "注意：" + "；".join(b_notes)
         return {
             "feasible": True,
             "message": message,
@@ -569,13 +783,18 @@ def plan_board(board: dict[str, Any]) -> dict[str, Any]:
             "report": rep,
             "total_assignments": selection["total_assignments"],
             "diagnostics": [],
+            "unavailable_b_strips": b_blocked,
         }
+    diags = list(selection["diagnostics"])
+    if b_notes:
+        diags = b_notes + diags
     return {
         "feasible": False,
-        "message": "排不出满足“余厚严格为正”的方案：" + "；".join(selection["diagnostics"]),
+        "message": "排不出满足“余厚严格为正”的方案：" + "；".join(diags),
         "combos": combos,
         "choice": {},
         "report": None,
         "total_assignments": selection["total_assignments"],
-        "diagnostics": selection["diagnostics"],
+        "diagnostics": diags,
+        "unavailable_b_strips": b_blocked,
     }

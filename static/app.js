@@ -31,6 +31,7 @@ const RETIRE_REASON_CN = {
   manual_regenerate: '手动重新排方案',
   board_updated: '展板参数已修改',
   strips_changed: '挂条 / 孔位已变更',
+  rule_violation: '旧表含不合规档位（0.5 mm 刻度 / B 档规则），已停用待重排',
 };
 
 const state = { detail: null, plan: null, viewChoice: {}, viewReport: null, preview: false };
@@ -270,6 +271,7 @@ function renderDetail(b) {
 function renderAlert() {
   const box = $('planAlert');
   const p = state.plan;
+  const b = state.detail || {};
   box.hidden = true;
   box.className = 'alert';
   if (!p) {
@@ -286,7 +288,16 @@ function renderAlert() {
     box.hidden = false;
   } else if (p.status === 'retired') {
     box.classList.add('alert-warn');
-    box.innerHTML = `<b>当前方案表已停用</b>（${esc(RETIRE_REASON_CN[p.retired_reason] || p.retired_reason || '已有新版本')}）。请查看下方最新版本。`;
+    const violations = (b.rule_check && b.rule_check.violations) || [];
+    if (b.rule_check && b.rule_check.needs_replan) {
+      const rules = b.rule_check.rules || [];
+      box.innerHTML = `<b>在用方案表含不合规档位，已按新规则停用。</b>
+        <div>请点击「↻ 重新排方案」按 0.5 mm 刻度与 B 档规则重排；历史表与原实测仍可在下方查看。</div>
+        ${violations.length ? `<ul>${violations.map((v) => `<li>${esc(v)}</li>`).join('')}</ul>` : ''}
+        ${rules.length ? `<div class="hint">现行规则：${rules.map((r) => esc(r)).join('；')}</div>` : ''}`;
+    } else {
+      box.innerHTML = `<b>当前方案表已停用</b>（${esc(RETIRE_REASON_CN[p.retired_reason] || p.retired_reason || '已有新版本')}）。请查看下方最新版本。`;
+    }
     box.hidden = false;
   } else {
     box.classList.add('alert-ok');
@@ -438,15 +449,17 @@ function renderPlan() {
         ${sc.combos.map((c) => {
           const checked = curIdx === c.index ? 'checked' : '';
           const isBestOpt = bestIdx === c.index;
+          const unavailable = c.available === false;
           return `
-          <label class="choice-opt">
+          <label class="choice-opt ${unavailable ? 'unavailable' : ''}">
             <input type="radio" name="choice-${sc.strip_id}" data-strip="${sc.strip_id}"
-                   data-idx="${c.index}" ${checked} ${p.status === 'infeasible' ? 'disabled' : ''}>
+                   data-idx="${c.index}" ${checked} ${(p.status !== 'active' || unavailable) ? 'disabled' : ''}>
             <span>
               <span class="co-name">${c.code}｜${esc(c.name.split('·')[1] || c.name.trim())}</span>
               <span class="co-depths">${esc(comboDepthText(sc, c))}</span>
+              ${unavailable ? `<span class="co-blocked">B 档不可用：无合规刻度（须达到下限、不超过加深目标且留 ≥1 mm 板厚）</span>` : ''}
             </span>
-            <span class="co-tag ${isBestOpt ? 'best' : ''}">${c.code}</span>
+            <span class="co-tag ${unavailable ? 'blocked' : isBestOpt ? 'best' : ''}">${c.code}${unavailable ? ' 不可用' : ''}</span>
           </label>`;
         }).join('')}
       </div>
@@ -468,7 +481,7 @@ function renderPlan() {
         <td>${fmt(h.x_mm, 0)} , ${fmt(h.y_mm, 0)}</td>
         <td>Ø${fmt(h.diameter_mm, 1)}</td>
         <td class="depth-a">${info ? fmt(info.std_depth_mm) : '—'}</td>
-        <td class="depth-b">${info ? fmt(info.deep_depth_mm) : '—'}</td>
+        <td class="depth-b">${info && info.deep_depth_mm !== null && info.deep_depth_mm !== undefined ? fmt(info.deep_depth_mm) : '—'}</td>
         <td class="depth-used">${used !== null && used !== undefined ? fmt(used) : '—'}</td>
         <td>
           <input class="actual-input" type="number" min="0" step="0.1" data-actual-input="${h.id}"

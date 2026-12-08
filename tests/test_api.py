@@ -208,5 +208,172 @@ class ApiCase(unittest.TestCase):
             tmp.cleanup()
 
 
+class StepScaleWorkflowTests(unittest.TestCase):
+    """0.5 mm 刻度、B 档不可用与旧表停用的 HTTP 工作流。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "test.db")
+        self._old_db_path = db.DB_PATH
+        db.DB_PATH = self.db_path
+        db.init_db(self.db_path)
+        self.app = create_app()
+        self.app.config["TESTING"] = True
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        db.DB_PATH = self._old_db_path
+        self.tmp.cleanup()
+
+    def post_json(self, path, payload):
+        return self.client.post(path, data=json.dumps(payload),
+                                content_type="application/json")
+
+    THIN_BOARD = {
+        "name": "薄板 12.5mm", "width_mm": 600, "height_mm": 400,
+        "thickness_mm": 12.5,
+        "strips": [{"face": "front", "label": "薄板挂条", "holes": [
+            {"x_mm": 150, "y_mm": 100, "diameter_mm": 8},
+            {"x_mm": 450, "y_mm": 100, "diameter_mm": 8}]}],
+    }
+
+    def test_backfill_12_1_uses_12_5_step_over_http(self):
+        created = self.post_json("/api/demo/boards", {}).get_json()
+        bid = created["board"]["id"]
+        hid = created["board"]["strips"][0]["holes"][0]["id"]
+        r = self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 12.1})
+        self.assertEqual(r.status_code, 200, r.data)
+        plan = r.get_json()["plan"]
+        info = next(h for h in plan["combos"][0]["holes"] if h["hole_id"] == hid)
+        self.assertEqual(info["depth_floor_mm"], 12.1)
+        self.assertEqual(info["std_depth_mm"], 12.5)  # 不再给出 12.0
+        self.assertGreaterEqual(plan["report"]["depths"][info["key"]], 12.1)
+        # 历史：v1 停用，v2 生效，实测与流水可查
+        self.assertEqual(plan["status"], "active")
+        self.assertEqual(plan["version"], 2)
+        board = r.get_json()["board"]
+        self.assertIn((1, "retired", "actual_updated"),
+                      [(p["version"], p["status"], p["retired_reason"])
+                       for p in board["plans"]])
+        audit = board["depth_audits"][0]
+        self.assertAlmostEqual(audit["depth_mm"], 12.1)
+
+    def test_thin_board_keeps_A_but_blocks_B(self):
+        r = self.post_json("/api/boards", self.THIN_BOARD)
+        self.assertEqual(r.status_code, 201, r.data)
+        data = r.get_json()
+        self.assertTrue(data["feasible"], data["message"])
+        combos = data["plan"]["combos"]
+        b = next(c for c in combos[0]["combos"] if c["index"] == 1)
+        self.assertFalse(b["available"])
+        self.assertEqual(b["depths"], {})
+        self.assertIn("搭配 B 不可用", b["unavailable_reason"])
+        self.assertEqual(data["plan"]["choice"], {"%d" % combos[0]["strip_id"]: 0})
+        # 手动预览选 B 被拒（409 B_UNAVAILABLE）
+        sid = combos[0]["strip_id"]
+        r2 = self.post_json(f"/api/boards/{data['board']['id']}/evaluate",
+                            {"choices": {str(sid): 1}})
+        self.assertEqual(r2.status_code, 409)
+        self.assertEqual(r2.get_json()["code"], "B_UNAVAILABLE")
+        # 选 A 仍可正常预览
+        r3 = self.post_json(f"/api/boards/{data['board']['id']}/evaluate",
+                            {"choices": {str(sid): 0}})
+        self.assertEqual(r3.status_code, 200)
+        self.assertTrue(r3.get_json()["report"]["feasible"])
+
+    def test_legacy_violating_active_plan_is_retired_on_open(self):
+        created = self.post_json("/api/demo/boards", {}).get_json()
+        bid = created["board"]["id"]
+        hid = created["board"]["strips"][0]["holes"][0]["id"]
+        # 先按新规则回填 12.1（v2 active，A=12.5）
+        self.post_json(f"/api/holes/{hid}/actual", {"depth_mm": 12.1})
+
+        # 用直连 SQL 把在用表改造成旧规则产物：A 回落到 12.0
+        conn = db.connect(self.db_path)
+        row = conn.execute(
+            "SELECT * FROM plan WHERE board_id = ? AND status = 'active' ORDER BY version DESC",
+            (bid,)).fetchone()
+        combos = json.loads(row["combos_json"])
+        key = "h%d" % hid
+        combos[0]["combos"][0]["depths"][key] = 12.0
+        conn.execute("UPDATE plan SET combos_json = ? WHERE id = ?",
+                     (json.dumps(combos, ensure_ascii=False), row["id"]))
+        conn.commit()
+        conn.close()
+
+        detail = self.client.get(f"/api/boards/{bid}").get_json()["board"]
+        chk = detail["rule_check"]
+        self.assertTrue(chk["checked"])
+        self.assertTrue(chk["needs_replan"])
+        self.assertIn("浅于下界 12.1", "；".join(chk["violations"]))
+        self.assertEqual(detail["plan"]["status"], "retired")
+        self.assertEqual(detail["plan"]["retired_reason"], "rule_violation")
+        # 违规明细随旧表快照保留，实测与新规则限深可查
+        stale = self.client.get(f"/api/plans/{detail['plan']['id']}").get_json()["plan"]
+        self.assertTrue(stale["meta"]["rule_violations"])
+        actual = next(h for s in detail["strips"] for h in s["holes"] if h["id"] == hid)
+        self.assertAlmostEqual(actual["actual_depth_mm"], 12.1)
+        self.assertTrue(detail["depth_audits"])
+
+        # 再次打开仍是停用状态（不会重复写入版本）
+        detail2 = self.client.get(f"/api/boards/{bid}").get_json()["board"]
+        self.assertEqual(detail2["plan"]["status"], "retired")
+        self.assertEqual(detail2["plan"]["version"], 2)
+
+        # 点「重新排方案」后产生合规新表，旧表历史保留
+        r = self.client.post(f"/api/boards/{bid}/plans")
+        self.assertEqual(r.status_code, 200, r.data)
+        body = r.get_json()
+        self.assertTrue(body["feasible"])
+        plan = body["plan"]
+        self.assertEqual(plan["status"], "active")
+        info = next(h for h in plan["combos"][0]["holes"] if h["hole_id"] == hid)
+        self.assertEqual(info["std_depth_mm"], 12.5)
+        versions = [(p["version"], p["status"]) for p in body["board"]["plans"]]
+        self.assertIn((2, "retired"), versions)
+        self.assertIn((3, "active"), versions)
+
+        # 合规表再次打开不再触发停用
+        detail3 = self.client.get(f"/api/boards/{bid}").get_json()["board"]
+        self.assertFalse(detail3["rule_check"]["needs_replan"])
+        self.assertEqual(detail3["plan"]["status"], "active")
+
+    def test_compliant_plan_is_kept_on_open(self):
+        created = self.post_json("/api/demo/boards", {}).get_json()
+        bid = created["board"]["id"]
+        before = created["plan"]
+        detail = self.client.get(f"/api/boards/{bid}").get_json()["board"]
+        self.assertTrue(detail["rule_check"]["checked"])
+        self.assertTrue(detail["rule_check"]["compliant"])
+        self.assertEqual(detail["plan"]["status"], "active")
+        self.assertEqual(detail["plan"]["version"], before["version"])
+
+    def test_b_unavailable_after_thickness_change(self):
+        # 从 28 mm 改成 12.5 mm：旧表停用并重排。
+        # Ø8 孔下限 12 > 留底上限 11.5 → 对应两挂条 B 不可用；
+        # Ø6 孔下限 10，B 取 11.5 仍合规；重合大孔使整板排不出。
+        created = self.post_json("/api/demo/boards", {}).get_json()
+        bid = created["board"]["id"]
+        r = self.client.patch(f"/api/boards/{bid}", data=json.dumps({"thickness_mm": 12.5}),
+                              content_type="application/json")
+        self.assertEqual(r.status_code, 200, r.data)
+        body = r.get_json()
+        self.assertFalse(body["feasible"])
+        b_by_dia = {}
+        for sc in body["plan"]["combos"]:
+            dia = sc["holes"][0]["diameter_mm"]
+            b_by_dia[dia] = next(c for c in sc["combos"] if c["index"] == 1)
+        self.assertFalse(b_by_dia[8]["available"])
+        self.assertEqual(b_by_dia[8]["depths"], {})
+        self.assertTrue(b_by_dia[6]["available"])
+        dia6_depths = b_by_dia[6]["depths"] or {}
+        self.assertEqual(sorted(dia6_depths.values()), [11.5, 11.5])
+        # 新表状态如实记录，旧演示表停用
+        self.assertEqual(body["plan"]["status"], "infeasible")
+        self.assertIn("搭配 B 不可用", body["message"])
+        self.assertEqual(body["board"]["plans"][0]["status"], "infeasible")
+        self.assertEqual(body["board"]["plans"][1]["status"], "retired")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

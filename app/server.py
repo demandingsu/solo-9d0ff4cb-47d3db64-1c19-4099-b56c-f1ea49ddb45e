@@ -89,6 +89,27 @@ def create_app() -> Flask:
         detail = db.board_detail(conn, board_id)
         if detail is None:
             return jsonify(ok=False, error="展板不存在"), 404
+
+        # 打开旧板：按现行 0.5 mm 刻度 / B 档规则复核「在用表」。
+        # 含违规档位（如 A 档浅于实测 12.1 mm、B 档越过加深目标或留底不足）
+        # 时立即停用旧表并提示重排；合规表照用。历史快照与实测流水不动。
+        active = detail.get("plan")
+        rule_check = {"checked": False, "compliant": True,
+                      "needs_replan": False, "violations": [],
+                      "rules": [engine.describe_combo_rule(0),
+                                engine.describe_combo_rule(1)]}
+        if active and active.get("status") == "active":
+            rule_check = engine.check_plan_compliance(detail, active)
+            if rule_check["needs_replan"]:
+                plan_id = active["id"]
+                db.retire_active_plans(conn, board_id, reason="rule_violation")
+                db.record_plan_rule_violations(conn, plan_id, rule_check["violations"])
+                detail = db.board_detail(conn, board_id)
+                latest = detail.get("plan") or {}
+                stale = (latest.get("meta") or {}).get("rule_violations") or []
+                if stale:
+                    latest["rule_violations"] = stale
+        detail["rule_check"] = rule_check
         return jsonify(ok=True, board=detail)
 
     @app.delete("/api/boards/<int:board_id>")
@@ -260,8 +281,25 @@ def create_app() -> Flask:
                 return jsonify(ok=False, error=f"搭配序号只能是 0 或 1（{key}）"), 400
             choice[str(key)] = idx
 
+        # 手动预览也遵守同一规则：任一挂条 B 档不可用时不得选 B
+        blocked = [
+            {"strip_id": sc["strip_id"], "label": sc.get("label", ""),
+             "reason": next((c.get("unavailable_reason", "") for c in sc["combos"]
+                             if c.get("index") == 1), "")}
+            for sc in combos
+            if choice.get(str(sc["strip_id"]), 0) == 1
+            and not engine.combo_available(sc, 1)
+        ]
+        if blocked:
+            return jsonify(
+                ok=False, code="B_UNAVAILABLE",
+                error="该挂条的搭配 B 不可用（无合规刻度），请改选搭配 A。",
+                blocked_b=blocked,
+            ), 409
+
         report = engine.evaluate_selection(board, combos, choice)
-        return jsonify(ok=True, report=report, combos=combos, choice=choice)
+        return jsonify(ok=True, report=report, combos=combos, choice=choice,
+                       unavailable_b_strips=engine.unavailable_b_strips(combos))
 
     @app.errorhandler(404)
     def not_found(_err):
